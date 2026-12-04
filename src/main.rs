@@ -18,10 +18,13 @@ use crossterm::terminal::{
 };
 use crossterm::{cursor, execute, queue, style};
 
-use braille::{DOTS_X, DOTS_Y, Encoder};
-use gpu::{Inputs, Renderer};
+use braille::{DOTS_X, DOTS_Y, Encoder, Style};
+use gpu::{Inputs, Renderer, Sampling};
 
 /// Render Shadertoy fragment shaders in the terminal.
+///
+/// Each character cell uses whatever fits best: blocks, diagonals or braille. The
+/// terminal needs to support Unicode 16 octants; if it doesn't, use --braille.
 ///
 /// Keys: q or Esc quits, Space pauses, r restarts. Drag the mouse to drive iMouse.
 #[derive(Parser)]
@@ -34,9 +37,21 @@ struct Args {
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..))]
     fps: u32,
 
-    /// Light every dot instead of dithering
-    #[arg(long)]
+    /// Draw dithered braille on black. Works in any terminal, and is the fastest
+    #[arg(long, group = "style")]
+    braille: bool,
+
+    /// Like --braille, but light every dot instead of dithering
+    #[arg(long, group = "style")]
     no_dither: bool,
+
+    /// Only use two-color block characters
+    #[arg(long, group = "style")]
+    use_background: bool,
+
+    /// Draw dithered braille on a soft glow, as suggested by Pup Hedon
+    #[arg(long, group = "style")]
+    hedon: bool,
 
     /// Print a single frame at this iTime, then exit
     #[arg(long, value_name = "SECONDS")]
@@ -47,8 +62,24 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let source = std::fs::read_to_string(&args.shader)
         .with_context(|| format!("could not read {}", args.shader.display()))?;
-    let mut renderer = Renderer::new(&source)?;
-    let mut encoder = Encoder::new(!args.no_dither);
+    let style = if args.braille {
+        Style::Dithered
+    } else if args.no_dither {
+        Style::Solid
+    } else if args.use_background {
+        Style::TwoColor
+    } else if args.hedon {
+        Style::Hedon
+    } else {
+        Style::Shapes
+    };
+    let sampling = match style {
+        Style::Dithered | Style::Solid => Sampling::Single,
+        Style::Hedon | Style::TwoColor => Sampling::Antialiased,
+        Style::Shapes => Sampling::Double,
+    };
+    let mut renderer = Renderer::new(&source, sampling)?;
+    let mut encoder = Encoder::new(style);
 
     match args.snapshot {
         Some(time) => snapshot(&mut renderer, &encoder, time),

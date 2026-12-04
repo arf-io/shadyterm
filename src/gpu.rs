@@ -34,6 +34,7 @@ uniform sampler2D iChannel0;
 uniform sampler2D iChannel1;
 uniform sampler2D iChannel2;
 uniform sampler2D iChannel3;
+uniform float shadyterm_Scale;
 out vec4 shadyterm_FragColor;
 #line 1
 ";
@@ -41,7 +42,7 @@ out vec4 shadyterm_FragColor;
 const FOOTER: &str = "
 void main() {
     vec4 color = vec4(0.0, 0.0, 0.0, 1.0);
-    mainImage(color, gl_FragCoord.xy);
+    mainImage(color, gl_FragCoord.xy / shadyterm_Scale);
     shadyterm_FragColor = vec4(color.rgb, 1.0);
 }";
 
@@ -58,7 +59,11 @@ pub struct Inputs {
 pub struct Renderer {
     gl: glow::Context,
     program: glow::Program,
-    target: glow::Texture,
+    /// What the shader draws to, `scale` times as large as it thinks.
+    canvas: Target,
+    /// Where the canvas is scaled down to, when antialiasing.
+    downscaled: Option<Target>,
+    scale: i32,
     width: i32,
     height: i32,
     pixels: Vec<u8>,
@@ -66,8 +71,22 @@ pub struct Renderer {
     _egl: Egl,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sampling {
+    Single,
+    /// Four samples per pixel, averaged.
+    Antialiased,
+    /// Four samples per pixel, returned as an image that is twice as large.
+    Double,
+}
+
+struct Target {
+    framebuffer: glow::Framebuffer,
+    texture: glow::Texture,
+}
+
 impl Renderer {
-    pub fn new(shader: &str) -> Result<Self> {
+    pub fn new(shader: &str, sampling: Sampling) -> Result<Self> {
         let egl = unsafe { Egl::load_required() }.context("could not load libEGL 1.5")?;
         create_context(&egl)?;
         // SAFETY: a GLES 3 context was just made current on this thread, and
@@ -85,15 +104,23 @@ impl Renderer {
             gl.use_program(Some(program));
             bind_noise_channels(&gl, program)?;
 
-            let target = gl.create_texture().map_err(|e| anyhow!(e))?;
-            let framebuffer = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            let scale = if sampling == Sampling::Single { 1 } else { 2 };
+            gl.uniform_1_f32(
+                gl.get_uniform_location(program, "shadyterm_Scale").as_ref(),
+                scale as f32,
+            );
+            let canvas = Target::new(&gl)?;
+            let downscaled = (sampling == Sampling::Antialiased)
+                .then(|| Target::new(&gl))
+                .transpose()?;
             gl.disable(glow::DITHER);
 
             Ok(Self {
                 gl,
                 program,
-                target,
+                canvas,
+                downscaled,
+                scale,
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
@@ -109,7 +136,8 @@ impl Renderer {
             self.resize(w, h)?;
         }
         let gl = &self.gl;
-        // SAFETY: the context is current and `pixels` holds exactly w * h RGBA8 texels.
+        // SAFETY: the context is current and `pixels` has room for exactly
+        // as many RGBA8 texels as are read.
         unsafe {
             let loc = |name: &str| gl.get_uniform_location(self.program, name);
             let rate = if inputs.time_delta > 0.0 {
@@ -128,12 +156,30 @@ impl Renderer {
             gl.uniform_4_f32(loc("iMouse").as_ref(), mx, my, mz, mw);
             gl.uniform_4_f32(loc("iDate").as_ref(), year, month, day, seconds);
 
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.canvas.framebuffer));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            if let Some(downscaled) = &self.downscaled {
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(downscaled.framebuffer));
+                // At exactly half the size, linear filtering averages 2x2 pixels.
+                gl.blit_framebuffer(
+                    0,
+                    0,
+                    w * self.scale,
+                    h * self.scale,
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::LINEAR,
+                );
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(downscaled.framebuffer));
+            }
             gl.read_pixels(
                 0,
                 0,
-                w,
-                h,
+                w * self.output_scale(),
+                h * self.output_scale(),
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(&mut self.pixels)),
@@ -145,13 +191,46 @@ impl Renderer {
         }
     }
 
+    /// How much larger the returned image is than what was asked for.
+    fn output_scale(&self) -> i32 {
+        match self.downscaled {
+            Some(_) => 1,
+            None => self.scale,
+        }
+    }
+
     fn resize(&mut self, w: i32, h: i32) -> Result<()> {
-        let gl = &self.gl;
-        // SAFETY: the context is current. Texture unit 4 is used so that the
-        // iChannel bindings on units 0-3 are left alone.
+        let (canvas_w, canvas_h) = (w * self.scale, h * self.scale);
+        // SAFETY: the context is current.
         unsafe {
+            self.canvas.resize(&self.gl, canvas_w, canvas_h)?;
+            if let Some(downscaled) = &self.downscaled {
+                downscaled.resize(&self.gl, w, h)?;
+            }
+            self.gl.viewport(0, 0, canvas_w, canvas_h);
+        }
+        let (out_w, out_h) = (w * self.output_scale(), h * self.output_scale());
+        self.pixels.resize((out_w * out_h * 4) as usize, 0);
+        (self.width, self.height) = (w, h);
+        Ok(())
+    }
+}
+
+impl Target {
+    unsafe fn new(gl: &glow::Context) -> Result<Self> {
+        unsafe {
+            Ok(Self {
+                framebuffer: gl.create_framebuffer().map_err(|e| anyhow!(e))?,
+                texture: gl.create_texture().map_err(|e| anyhow!(e))?,
+            })
+        }
+    }
+
+    unsafe fn resize(&self, gl: &glow::Context, w: i32, h: i32) -> Result<()> {
+        unsafe {
+            // Unit 4, so that the iChannel bindings on units 0-3 are left alone.
             gl.active_texture(glow::TEXTURE4);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.target));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
@@ -163,20 +242,18 @@ impl Renderer {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(None),
             );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
                 glow::TEXTURE_2D,
-                Some(self.target),
+                Some(self.texture),
                 0,
             );
             if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
                 bail!("could not create a {w}x{h} framebuffer");
             }
-            gl.viewport(0, 0, w, h);
         }
-        self.pixels.resize((w * h * 4) as usize, 0);
-        (self.width, self.height) = (w, h);
         Ok(())
     }
 }
