@@ -75,7 +75,7 @@ fn main() -> Result<()> {
     let style = args.style.style();
     let sampling = match style {
         Style::Dithered | Style::Solid => Sampling::Single,
-        Style::Hedon | Style::TwoColor => Sampling::Antialiased,
+        Style::Glow | Style::TwoColor => Sampling::Antialiased,
         Style::Shapes => Sampling::Double,
     };
     let adjustments = gpu::ColorAdjustments {

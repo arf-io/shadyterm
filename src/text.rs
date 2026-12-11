@@ -47,10 +47,10 @@ const OTHER_OCTANTS: [(u8, char); 26] = [
 /// Order in which dots light up as a cell gets brighter, row by row.
 const RANKS: [u8; DOTS] = [0, 4, 6, 2, 1, 5, 7, 3];
 
-/// How bright the background of the Hedon style is, in linear light.
+/// How bright the background of the Glow style is, in linear light.
 const GLOW: f32 = 0.12;
 
-/// How much the Hedon style exaggerates differences in brightness between a pixel
+/// How much the Glow style exaggerates differences in brightness between a pixel
 /// and its surroundings, which reach this many pixels in each direction.
 const SHARPNESS: f32 = 2.0;
 const SHARPEN_RADIUS: usize = 4;
@@ -146,7 +146,7 @@ pub enum Style {
     Solid,
     /// Dithered braille on a dim, blurred copy of the image. The dots are
     /// sharpened, to stand out from it.
-    Hedon,
+    Glow,
     /// Octants: block characters with the same 2x4 grid as braille, but without
     /// gaps between the dots. Each cell gets the two colors that suit it best.
     TwoColor,
@@ -171,7 +171,7 @@ impl Style {
     fn tolerance(self) -> u8 {
         match self {
             Style::Dithered | Style::Solid => 8,
-            Style::Hedon | Style::TwoColor | Style::Shapes => 2,
+            Style::Glow | Style::TwoColor | Style::Shapes => 2,
         }
     }
 }
@@ -227,7 +227,7 @@ impl Encoder {
             .map(|i| linear_to_srgb(i as f32 / (LINEAR_STEPS - 1) as f32))
             .collect();
         let (glyphs, coverage) = match style {
-            Style::Dithered | Style::Solid | Style::Hedon => (braille().to_vec(), Vec::new()),
+            Style::Dithered | Style::Solid | Style::Glow => (braille().to_vec(), Vec::new()),
             Style::TwoColor => (octants().to_vec(), Vec::new()),
             Style::Shapes => shapes(),
         };
@@ -289,7 +289,7 @@ impl Encoder {
             fg: None,
             bg: match self.style {
                 Style::Dithered | Style::Solid => Some(BLACK),
-                Style::Hedon | Style::TwoColor | Style::Shapes => None,
+                Style::Glow | Style::TwoColor | Style::Shapes => None,
             },
         }
     }
@@ -308,7 +308,7 @@ impl Encoder {
         };
         let encode = |blocks: &[_]| blocks.iter().map(|block| self.encode_cell(block)).collect();
         let blocks = read_blocks(pixels);
-        if self.style != Style::Hedon {
+        if self.style != Style::Glow {
             return encode(&blocks);
         }
         let mut cells: Vec<Cell> = encode(&read_blocks(&sharpen(pixels, cols * DOTS_X)));
@@ -785,8 +785,8 @@ mod tests {
     }
 
     #[test]
-    fn hedon_background_is_a_dim_copy() {
-        let encoder = Encoder::new(Style::Hedon);
+    fn glow_background_is_a_dim_copy() {
+        let encoder = Encoder::new(Style::Glow);
         let (cols, rows) = (7, 4);
         let pixels = vec![255; cols * rows * DOTS * 4];
         let expected = [linear_to_srgb(GLOW); 3];

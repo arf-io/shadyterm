@@ -31,7 +31,7 @@ pub struct StyleArgs {
 
     /// Draw dithered braille on a soft glow, as suggested by Pup Hedon
     #[arg(long, group = "style")]
-    hedon: bool,
+    glow: bool,
 }
 
 impl StyleArgs {
@@ -42,8 +42,8 @@ impl StyleArgs {
             Style::Solid
         } else if self.blocks {
             Style::TwoColor
-        } else if self.hedon {
-            Style::Hedon
+        } else if self.glow {
+            Style::Glow
         } else {
             Style::Shapes
         }
