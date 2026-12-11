@@ -1,5 +1,7 @@
 //! Headless OpenGL ES 3 renderer that speaks Shadertoy's conventions.
 
+use std::collections::HashMap;
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use glow::HasContext;
 use khronos_egl as egl;
@@ -77,8 +79,19 @@ pub struct Renderer {
     width: i32,
     height: i32,
     pixels: Vec<u8>,
+    /// Uniforms the shader declares itself, by name, that `set_data` can set.
+    data: HashMap<String, DataUniform>,
     // Keeps libEGL loaded for as long as the context is in use.
     _egl: Egl,
+}
+
+/// A float or int uniform, or an array of them, that the shader declares.
+struct DataUniform {
+    location: glow::UniformLocation,
+    /// GL type, such as FLOAT_VEC4.
+    kind: u32,
+    /// Array length, or 1.
+    length: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +151,7 @@ impl Renderer {
                 .then(|| Target::new(&gl))
                 .transpose()?;
             gl.disable(glow::DITHER);
+            let data = data_uniforms(&gl, program);
 
             Ok(Self {
                 gl,
@@ -148,6 +162,7 @@ impl Renderer {
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
+                data,
                 _egl: egl,
             })
         }
@@ -213,6 +228,45 @@ impl Renderer {
                 code => bail!("OpenGL error 0x{code:04x} while rendering"),
             }
         }
+    }
+
+    /// Sets a uniform that the shader declares itself, such as `level`,
+    /// `music.bass` or `spectrum`. Arrays and vectors take their components in
+    /// order; fewer values leave the rest unchanged. Returns false if the
+    /// shader doesn't use the name, so one set of values can feed any shader.
+    pub fn set_data(&mut self, name: &str, values: &[f32]) -> Result<bool> {
+        let Some(uniform) = self.data.get(name) else {
+            return Ok(false);
+        };
+        let components = match uniform.kind {
+            glow::FLOAT | glow::INT => 1,
+            glow::FLOAT_VEC2 | glow::INT_VEC2 => 2,
+            glow::FLOAT_VEC3 | glow::INT_VEC3 => 3,
+            _ => 4,
+        };
+        let count = values.len() / components;
+        anyhow::ensure!(
+            values.len().is_multiple_of(components) && (1..=uniform.length).contains(&count),
+            "{name} takes up to {} values, in groups of {components}",
+            components * uniform.length,
+        );
+        let loc = Some(&uniform.location);
+        let ints: Vec<i32> = values.iter().map(|v| v.round() as i32).collect();
+        let gl = &self.gl;
+        // SAFETY: the context is current and the program is always in use.
+        unsafe {
+            match uniform.kind {
+                glow::FLOAT => gl.uniform_1_f32_slice(loc, values),
+                glow::FLOAT_VEC2 => gl.uniform_2_f32_slice(loc, values),
+                glow::FLOAT_VEC3 => gl.uniform_3_f32_slice(loc, values),
+                glow::FLOAT_VEC4 => gl.uniform_4_f32_slice(loc, values),
+                glow::INT => gl.uniform_1_i32_slice(loc, &ints),
+                glow::INT_VEC2 => gl.uniform_2_i32_slice(loc, &ints),
+                glow::INT_VEC3 => gl.uniform_3_i32_slice(loc, &ints),
+                _ => gl.uniform_4_i32_slice(loc, &ints),
+            }
+        }
+        Ok(true)
     }
 
     /// How much larger the returned image is than what was asked for.
@@ -360,6 +414,62 @@ unsafe fn link_program(gl: &glow::Context, shader: &str) -> Result<glow::Program
         }
         Ok(program)
     }
+}
+
+/// The float and int uniforms that the shader adds to Shadertoy's, by the
+/// name a data file uses: `level`, `music.bass`, or `spectrum` for an array.
+unsafe fn data_uniforms(
+    gl: &glow::Context,
+    program: glow::Program,
+) -> HashMap<String, DataUniform> {
+    const SHADERTOY: [&str; 10] = [
+        "iResolution",
+        "iTime",
+        "iTimeDelta",
+        "iFrameRate",
+        "iFrame",
+        "iChannelTime",
+        "iChannelResolution",
+        "iMouse",
+        "iDate",
+        "iSampleRate",
+    ];
+    const KINDS: [u32; 8] = [
+        glow::FLOAT,
+        glow::FLOAT_VEC2,
+        glow::FLOAT_VEC3,
+        glow::FLOAT_VEC4,
+        glow::INT,
+        glow::INT_VEC2,
+        glow::INT_VEC3,
+        glow::INT_VEC4,
+    ];
+    let mut data = HashMap::new();
+    unsafe {
+        for index in 0..gl.get_active_uniforms(program) {
+            let Some(active) = gl.get_active_uniform(program, index) else {
+                continue;
+            };
+            let name = active.name.strip_suffix("[0]").unwrap_or(&active.name);
+            if SHADERTOY.contains(&name)
+                || name.starts_with("shadyterm_")
+                || !KINDS.contains(&active.utype)
+            {
+                continue;
+            }
+            if let Some(location) = gl.get_uniform_location(program, &active.name) {
+                data.insert(
+                    name.to_owned(),
+                    DataUniform {
+                        location,
+                        kind: active.utype,
+                        length: active.size.max(1) as usize,
+                    },
+                );
+            }
+        }
+    }
+    data
 }
 
 /// Binds one RGBA noise texture to all four channels. Shadertoy's own textures

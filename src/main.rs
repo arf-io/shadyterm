@@ -1,3 +1,4 @@
+mod data;
 mod glsl;
 mod gpu;
 
@@ -10,6 +11,7 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 
+use data::DataFile;
 use gpu::{Inputs, Renderer, Sampling};
 use shadyterm::terminal::{self, Screen, StyleArgs};
 use shadyterm::text::{DOTS_X, DOTS_Y, Encoder, Style};
@@ -48,6 +50,11 @@ struct Args {
     /// Print a single frame at this iTime, then exit
     #[arg(long, value_name = "SECONDS")]
     snapshot: Option<f32>,
+
+    /// Set uniforms that the shader declares itself from a file of `name value...`
+    /// lines, such as `level 0.4`. The file is read again whenever it changes.
+    #[arg(long, value_name = "FILE")]
+    data: Option<PathBuf>,
 }
 
 fn parse_nonnegative_factor(value: &str) -> Result<f32> {
@@ -85,6 +92,10 @@ fn main() -> Result<()> {
     };
     let mut renderer = Renderer::new(&source, sampling, adjustments)?;
     let encoder = Encoder::new(style);
+    let mut data = args.data.map(DataFile::new);
+    if let Some(data) = &mut data {
+        data.refresh(&mut renderer)?;
+    }
 
     match args.snapshot {
         Some(time) => snapshot(&mut renderer, &encoder, time),
@@ -93,6 +104,7 @@ fn main() -> Result<()> {
             play(
                 &mut renderer,
                 &mut screen,
+                data.as_mut(),
                 Duration::from_secs(1) / args.fps,
             )
         }
@@ -110,7 +122,12 @@ fn snapshot(renderer: &mut Renderer, encoder: &Encoder, time: f32) -> Result<()>
     terminal::print(encoder, pixels, cols, rows)
 }
 
-fn play(renderer: &mut Renderer, screen: &mut Screen, frame_time: Duration) -> Result<()> {
+fn play(
+    renderer: &mut Renderer,
+    screen: &mut Screen,
+    mut data: Option<&mut DataFile>,
+    frame_time: Duration,
+) -> Result<()> {
     let mut inputs = Inputs::default();
     let mut paused = false;
     let mut last = Instant::now();
@@ -124,6 +141,11 @@ fn play(renderer: &mut Renderer, screen: &mut Screen, frame_time: Duration) -> R
             inputs.time_delta = delta;
         }
         inputs.date = date();
+        if let Some(data) = data.as_deref_mut() {
+            // A writer may be partway through the file. Keep the last values
+            // and read it again on the next frame.
+            let _ = data.refresh(renderer);
+        }
 
         let (cols, rows) = terminal::size()?;
         let pixels = renderer.render(cols * DOTS_X, rows * DOTS_Y, &inputs)?;
