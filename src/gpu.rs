@@ -35,6 +35,7 @@ uniform sampler2D iChannel1;
 uniform sampler2D iChannel2;
 uniform sampler2D iChannel3;
 uniform float shadyterm_Scale;
+uniform vec3 shadyterm_ColorAdjustments;
 out vec4 shadyterm_FragColor;
 #line 1
 ";
@@ -43,7 +44,16 @@ const FOOTER: &str = "
 void main() {
     vec4 color = vec4(0.0, 0.0, 0.0, 1.0);
     mainImage(color, gl_FragCoord.xy / shadyterm_Scale);
-    shadyterm_FragColor = vec4(color.rgb, 1.0);
+    vec3 rgb = clamp(color.rgb, 0.0, 1.0);
+    float gammaExponent = shadyterm_ColorAdjustments.y;
+    float contrast = shadyterm_ColorAdjustments.z;
+    if (gammaExponent != 1.0) {
+        rgb = pow(rgb, vec3(gammaExponent));
+    }
+    if (contrast != 1.0) {
+        rgb = clamp((rgb - 0.5) * contrast + 0.5, 0.0, 1.0);
+    }
+    shadyterm_FragColor = vec4(rgb * shadyterm_ColorAdjustments.x, 1.0);
 }";
 
 /// Per-frame shader inputs, named after the Shadertoy uniforms they feed.
@@ -80,13 +90,19 @@ pub enum Sampling {
     Double,
 }
 
+pub struct ColorAdjustments {
+    pub brightness: f32,
+    pub gamma: f32,
+    pub contrast: f32,
+}
+
 struct Target {
     framebuffer: glow::Framebuffer,
     texture: glow::Texture,
 }
 
 impl Renderer {
-    pub fn new(shader: &str, sampling: Sampling) -> Result<Self> {
+    pub fn new(shader: &str, sampling: Sampling, adjustments: ColorAdjustments) -> Result<Self> {
         let egl = unsafe { Egl::load_required() }.context("could not load libEGL 1.5")?;
         create_context(&egl)?;
         // SAFETY: a GLES 3 context was just made current on this thread, and
@@ -108,6 +124,14 @@ impl Renderer {
             gl.uniform_1_f32(
                 gl.get_uniform_location(program, "shadyterm_Scale").as_ref(),
                 scale as f32,
+            );
+            // Keep pow's exponent finite and positive even for extreme gamma values.
+            let gamma_exponent = adjustments.gamma.recip().clamp(f32::MIN_POSITIVE, f32::MAX);
+            gl.uniform_3_f32(
+                gl.get_uniform_location(program, "shadyterm_ColorAdjustments").as_ref(),
+                adjustments.brightness,
+                gamma_exponent,
+                adjustments.contrast,
             );
             let canvas = Target::new(&gl)?;
             let downscaled = (sampling == Sampling::Antialiased)

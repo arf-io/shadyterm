@@ -1,25 +1,18 @@
-mod braille;
 mod glsl;
 mod gpu;
 
-use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use crossterm::terminal::{
-    self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen,
-    LeaveAlternateScreen,
-};
-use crossterm::{cursor, execute, queue, style};
 
-use braille::{DOTS_X, DOTS_Y, Encoder, Style};
 use gpu::{Inputs, Renderer, Sampling};
+use shadyterm::terminal::{self, Screen, StyleArgs};
+use shadyterm::text::{DOTS_X, DOTS_Y, Encoder, Style};
 
 /// Render Shadertoy fragment shaders in the terminal.
 ///
@@ -37,57 +30,69 @@ struct Args {
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..))]
     fps: u32,
 
-    /// Draw dithered braille on black. Works in any terminal, and is the fastest
-    #[arg(long, group = "style")]
-    braille: bool,
+    #[command(flatten)]
+    style: StyleArgs,
 
-    /// Like --braille, but light every dot instead of dithering
-    #[arg(long, group = "style")]
-    no_dither: bool,
+    /// Scale shader RGB values (0 for black, 1 for normal brightness)
+    #[arg(long, default_value_t = 1.0, value_name = "FACTOR", value_parser = parse_nonnegative_factor)]
+    brightness: f32,
 
-    /// Only use two-color block characters
-    #[arg(long, group = "style")]
-    use_background: bool,
+    /// Adjust midtones (above 1 lightens, below 1 darkens)
+    #[arg(long, default_value_t = 1.0, value_name = "FACTOR", value_parser = parse_gamma)]
+    gamma: f32,
 
-    /// Draw dithered braille on a soft glow, as suggested by Pup Hedon
-    #[arg(long, group = "style")]
-    hedon: bool,
+    /// Scale contrast around middle gray (0 for flat gray, 1 for normal contrast)
+    #[arg(long, default_value_t = 1.0, value_name = "FACTOR", value_parser = parse_nonnegative_factor)]
+    contrast: f32,
 
     /// Print a single frame at this iTime, then exit
     #[arg(long, value_name = "SECONDS")]
     snapshot: Option<f32>,
 }
 
+fn parse_nonnegative_factor(value: &str) -> Result<f32> {
+    let factor: f32 = value.parse()?;
+    anyhow::ensure!(
+        factor.is_finite() && factor >= 0.0,
+        "expected a finite, non-negative factor"
+    );
+    Ok(factor)
+}
+
+fn parse_gamma(value: &str) -> Result<f32> {
+    let factor: f32 = value.parse()?;
+    anyhow::ensure!(
+        factor.is_finite() && factor > 0.0,
+        "expected a finite, positive factor"
+    );
+    Ok(factor)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let source = std::fs::read_to_string(&args.shader)
         .with_context(|| format!("could not read {}", args.shader.display()))?;
-    let style = if args.braille {
-        Style::Dithered
-    } else if args.no_dither {
-        Style::Solid
-    } else if args.use_background {
-        Style::TwoColor
-    } else if args.hedon {
-        Style::Hedon
-    } else {
-        Style::Shapes
-    };
+    let style = args.style.style();
     let sampling = match style {
         Style::Dithered | Style::Solid => Sampling::Single,
         Style::Hedon | Style::TwoColor => Sampling::Antialiased,
         Style::Shapes => Sampling::Double,
     };
-    let mut renderer = Renderer::new(&source, sampling)?;
-    let mut encoder = Encoder::new(style);
+    let adjustments = gpu::ColorAdjustments {
+        brightness: args.brightness,
+        gamma: args.gamma,
+        contrast: args.contrast,
+    };
+    let mut renderer = Renderer::new(&source, sampling, adjustments)?;
+    let encoder = Encoder::new(style);
 
     match args.snapshot {
         Some(time) => snapshot(&mut renderer, &encoder, time),
         None => {
-            let _screen = Screen::enter()?;
+            let mut screen = Screen::enter(encoder)?;
             play(
                 &mut renderer,
-                &mut encoder,
+                &mut screen,
                 Duration::from_secs(1) / args.fps,
             )
         }
@@ -95,28 +100,20 @@ fn main() -> Result<()> {
 }
 
 fn snapshot(renderer: &mut Renderer, encoder: &Encoder, time: f32) -> Result<()> {
-    let (cols, rows) = terminal_size().unwrap_or((80, 24));
-    let rows = rows.saturating_sub(1).max(1); // leave room for the prompt
+    let (cols, rows) = terminal::print_size();
     let inputs = Inputs {
         time,
         date: date(),
         ..Default::default()
     };
     let pixels = renderer.render(cols * DOTS_X, rows * DOTS_Y, &inputs)?;
-    let mut out = Vec::new();
-    encoder.encode_lines(pixels, cols, rows, &mut out);
-    io::stdout().write_all(&out)?;
-    Ok(())
+    terminal::print(encoder, pixels, cols, rows)
 }
 
-fn play(renderer: &mut Renderer, encoder: &mut Encoder, frame_time: Duration) -> Result<()> {
+fn play(renderer: &mut Renderer, screen: &mut Screen, frame_time: Duration) -> Result<()> {
     let mut inputs = Inputs::default();
-    // tmux redraws the whole pane after a synchronized update, which is so much
-    // output that it ends up dropping most frames.
-    let sync = std::env::var_os("TMUX").is_none();
     let mut paused = false;
     let mut last = Instant::now();
-    let mut out = Vec::new();
 
     loop {
         let start = Instant::now();
@@ -128,19 +125,9 @@ fn play(renderer: &mut Renderer, encoder: &mut Encoder, frame_time: Duration) ->
         }
         inputs.date = date();
 
-        let (cols, rows) = terminal_size()?;
+        let (cols, rows) = terminal::size()?;
         let pixels = renderer.render(cols * DOTS_X, rows * DOTS_Y, &inputs)?;
-        out.clear();
-        if sync {
-            queue!(out, BeginSynchronizedUpdate)?;
-        }
-        encoder.encode_frame(pixels, cols, rows, &mut out);
-        if sync {
-            queue!(out, EndSynchronizedUpdate)?;
-        }
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(&out)?;
-        stdout.flush()?;
+        screen.draw(pixels, cols, rows)?;
 
         if !paused {
             inputs.frame += 1;
@@ -182,11 +169,6 @@ fn play(renderer: &mut Renderer, encoder: &mut Encoder, frame_time: Duration) ->
     }
 }
 
-fn terminal_size() -> Result<(usize, usize)> {
-    let (cols, rows) = terminal::size()?;
-    Ok((usize::from(cols.max(1)), usize::from(rows.max(1))))
-}
-
 /// The iDate uniform: year, month (from 0), day, seconds since midnight. In UTC.
 fn date() -> [f32; 4] {
     let now = SystemTime::now()
@@ -207,37 +189,4 @@ fn date() -> [f32; 4] {
     let month = (shifted_month + 2) % 12;
     let year = year_of_era + era * 400 + i64::from(month < 2);
     [year as f32, month as f32, day as f32, seconds]
-}
-
-/// Puts the terminal into full-screen mode, and restores it when dropped.
-struct Screen;
-
-impl Screen {
-    fn enter() -> Result<Self> {
-        terminal::enable_raw_mode().context("shadyterm needs an interactive terminal")?;
-        let screen = Self;
-        execute!(
-            io::stdout(),
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            cursor::Hide,
-            terminal::DisableLineWrap,
-            style::SetBackgroundColor(style::Color::Rgb { r: 0, g: 0, b: 0 }),
-        )?;
-        Ok(screen)
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let _ = execute!(
-            io::stdout(),
-            style::ResetColor,
-            terminal::EnableLineWrap,
-            cursor::Show,
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-        );
-        let _ = terminal::disable_raw_mode();
-    }
 }

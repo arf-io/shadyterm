@@ -56,8 +56,8 @@ const SHARPNESS: f32 = 2.0;
 const SHARPEN_RADIUS: usize = 4;
 
 /// The shapes style looks at this many samples per cell.
-pub const SAMPLES_X: usize = 4;
-pub const SAMPLES_Y: usize = 8;
+const SAMPLES_X: usize = 4;
+const SAMPLES_Y: usize = 8;
 const SAMPLES: usize = SAMPLES_X * SAMPLES_Y;
 
 /// The shapes style uses braille where the rarer color has at most this many of a
@@ -157,6 +157,14 @@ pub enum Style {
 }
 
 impl Style {
+    /// The width and height of the image that fills this many columns and rows.
+    pub fn image_size(self, cols: usize, rows: usize) -> (usize, usize) {
+        match self {
+            Style::Shapes => (cols * SAMPLES_X, rows * SAMPLES_Y),
+            _ => (cols * DOTS_X, rows * DOTS_Y),
+        }
+    }
+
     /// Largest per-channel color difference that isn't worth sending. Color
     /// changes are most of the output, and terminals struggle to keep up. But
     /// on large areas of color, even small differences are visible.
@@ -235,7 +243,8 @@ impl Encoder {
     }
 
     /// Appends the text that turns the previous frame into this one.
-    /// `pixels` is RGBA8 with the bottom row first, as OpenGL returns it.
+    /// `pixels` is RGBA8 with the bottom row first, as OpenGL returns it, and has the
+    /// size given by [`Style::image_size`].
     pub fn encode_frame(&mut self, pixels: &[u8], cols: usize, rows: usize, out: &mut Vec<u8>) {
         if self.shown_size != (cols, rows) {
             self.shown_size = (cols, rows);

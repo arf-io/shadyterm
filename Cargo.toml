@@ -2,12 +2,14 @@
 name = "shadyterm"
 version = "0.1.0"
 edition = "2024"
+default-run = "shadyterm"
 
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
 glow = "0.18.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 khronos-egl = { version = "6.0.0", default-features = false, features = ["dynamic", "1_5"] }
 
 # Without optimizations, encoding frames is too slow for smooth playback.
